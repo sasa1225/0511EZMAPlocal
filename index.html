@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>臺灣地圖 - 自訂興趣點</title>
+    
+    <!-- 引入 Tailwind CSS (用於介面排版) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- 引入 Leaflet.js 的 CSS 與 JS (地圖核心) -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    
+    <!-- 引入 Phosphor Icons (圖示庫) -->
+    <script src="https://unpkg.com/@phosphor-icons/web"></script>
+
+    <style>
+        /* 確保地圖層級正確，避免覆蓋側邊欄 */
+        #map { height: 100%; width: 100%; z-index: 10; }
+        
+        /* 隱藏預設捲軸，美化側邊欄 */
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background-color: #cbd5e1; border-radius: 20px; }
+        
+        /* 自訂地圖標記的樣式 */
+        .custom-marker {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: none;
+            border: none;
+        }
+    </style>
+</head>
+<body class="h-screen w-screen flex overflow-hidden bg-gray-50 text-gray-800 font-sans">
+
+    <!-- 左側控制面板 -->
+    <div class="w-80 sm:w-96 bg-white shadow-xl z-20 flex flex-col h-full flex-shrink-0">
+        <!-- 標題區 -->
+        <div class="p-5 border-b bg-blue-50">
+            <h1 class="text-xl font-bold flex items-center gap-2 text-blue-800">
+                <i class="ph-fill ph-map-trifold text-2xl"></i>
+                臺灣地圖工具
+            </h1>
+            <p class="text-xs text-blue-600 mt-1">NLSC 圖資 • 本地儲存 • 路徑規劃</p>
+        </div>
+
+        <!-- 搜尋區 -->
+        <div class="p-5 border-b">
+            <form id="searchForm" class="flex gap-2">
+                <input type="text" id="searchInput" placeholder="搜尋地點或地址..." 
+                    class="flex-1 border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-shadow">
+                <button type="submit" class="bg-blue-600 text-white px-3 py-2 rounded-md hover:bg-blue-700 transition-colors flex items-center justify-center">
+                    <i class="ph ph-magnifying-glass text-lg"></i>
+                </button>
+            </form>
+            <div id="searchStatus" class="text-xs text-gray-500 mt-2 hidden">搜尋中...</div>
+            
+            <div class="mt-4 p-3 bg-gray-50 rounded-md text-xs text-gray-600 border border-gray-100 flex gap-2 items-start">
+                <i class="ph-fill ph-info text-blue-500 text-base flex-shrink-0 mt-0.5"></i>
+                <p>在地圖任意處<b>點擊</b>可新增興趣點。<br>列表可調整順序，系統將自動繪製路線。</p>
+            </div>
+        </div>
+
+        <!-- 興趣點清單區 -->
+        <div class="flex-1 overflow-y-auto p-5 custom-scrollbar">
+            <div class="flex items-center justify-between mb-3">
+                <h2 class="text-sm font-bold text-gray-700 flex items-center gap-1">
+                    <i class="ph-fill ph-push-pin text-gray-500"></i> 我的興趣點
+                </h2>
+                <span id="poiCount" class="text-xs bg-gray-200 text-gray-600 px-2 py-0.5 rounded-full">0</span>
+            </div>
+            
+            <!-- 動態生成的清單 -->
+            <ul id="poiList" class="space-y-2">
+                <li id="emptyState" class="text-sm text-gray-400 text-center py-6 border-2 border-dashed rounded-md border-gray-200">
+                    載入中... 或尚未新增任何興趣點
+                </li>
+            </ul>
+        </div>
+    </div>
+
+    <!-- 右側地圖容器 -->
+    <div class="flex-1 relative bg-gray-200">
+        <div id="map"></div>
+    </div>
+
+    <!-- 系統主程式邏輯 -->
+    <script>
+        // ==========================================
+        // 1. 本地儲存 (Local Storage) 初始化
+        // ==========================================
+        const STORAGE_KEY = 'nlsc_map_pois';
+
+        // ==========================================
+        // 2. 地圖初始化與圖層設定
+        // ==========================================
+        const map = L.map('map', { zoomControl: false }).setView([23.7, 120.96], 8);
+        L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+        const nlscUrl = 'https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}';
+        L.tileLayer(nlscUrl, {
+            maxZoom: 19, minZoom: 6,
+            attribution: '&copy; <a href="https://maps.nlsc.gov.tw/" target="_blank">內政部國土測繪中心</a>'
+        }).addTo(map);
+
+        // 狀態變數
+        let pois = [];             // 存放興趣點資料的陣列
+        let searchMarker = null;   // 暫存搜尋結果
+        let routeLayer = null;     // 暫存路徑圖層
+
+        // 帶有數字序號的自訂圖示
+        const createNumberedIcon = (number, colorClass) => {
+            return L.divIcon({
+                className: 'custom-marker',
+                html: `
+                    <div class="relative flex flex-col items-center justify-center">
+                        <i class="ph-fill ph-map-pin text-4xl drop-shadow-md ${colorClass}"></i>
+                        <span class="absolute text-white font-bold text-xs" style="top: 6px;">${number}</span>
+                    </div>
+                `,
+                iconSize: [32, 32],
+                iconAnchor: [16, 32],
+                popupAnchor: [0, -32]
+            });
+        };
+        const searchIcon = createNumberedIcon('?', 'text-blue-600');
+
+        // ==========================================
+        // 3. 本地資料讀取與路徑規劃
+        // ==========================================
+        
+        // 將資料儲存至 LocalStorage
+        function savePOIsToStorage() {
+            // 過濾掉 marker 等無法序列化的 Leaflet 物件
+            const dataToSave = pois.map(p => ({
+                id: p.id,
+                name: p.name,
+                lat: p.lat,
+                lng: p.lng,
+                order: p.order
+            }));
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(dataToSave));
+        }
+
+        // 從 LocalStorage 載入資料
+        function loadPOIs() {
+            // 清理舊的地圖標記
+            pois.forEach(p => {
+                if (p.marker) map.removeLayer(p.marker);
+            });
+
+            const storedData = localStorage.getItem(STORAGE_KEY);
+            let loadedPois = storedData ? JSON.parse(storedData) : [];
+            
+            // 依據 order 欄位進行排序
+            loadedPois.sort((a, b) => a.order - b.order);
+
+            // 重新建立地圖標記並配發編號
+            pois = loadedPois.map((p, index) => {
+                p.order = index; // 確保排序連續
+                const seqNum = index + 1;
+                const marker = L.marker([p.lat, p.lng], { 
+                    icon: createNumberedIcon(seqNum, 'text-red-500') 
+                }).addTo(map);
+                
+                marker.bindPopup(`
+                    <div class="text-center p-1">
+                        <strong class="text-base text-gray-800">#${seqNum} ${p.name}</strong>
+                        <div class="text-xs text-gray-500 mt-1">${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}</div>
+                    </div>
+                `);
+                return { ...p, marker };
+            });
+
+            renderPOIList();
+            updateRoute(); // 每次資料更新時重繪路徑
+        }
+
+        // 自動規劃 OSRM 路徑
+        async function updateRoute() {
+            if (routeLayer) {
+                map.removeLayer(routeLayer);
+                routeLayer = null;
+            }
+            if (pois.length < 2) return; // 兩個點以上才規劃路徑
+
+            // 將坐標組合給 OSRM (格式: lon,lat;lon,lat)
+            const coords = pois.map(p => `${p.lng},${p.lat}`).join(';');
+            const url = `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`;
+
+            try {
+                const response = await fetch(url);
+                const data = await response.json();
+                if (data.code === 'Ok' && data.routes.length > 0) {
+                    const routeGeoJSON = data.routes[0].geometry;
+                    routeLayer = L.geoJSON(routeGeoJSON, {
+                        style: { color: '#3b82f6', weight: 5, opacity: 0.7, dashArray: '10, 10' }
+                    }).addTo(map);
+                }
+            } catch (e) {
+                console.error("路徑規劃發生錯誤:", e);
+            }
+        }
+
+        // ==========================================
+        // 4. 操作行為與介面更新
+        // ==========================================
+
+        // 新增點位 (寫入 LocalStorage)
+        window.addPOI = function(name, lat, lng) {
+            const id = Date.now().toString();
+            // 決定新節點的順序 (放置於最後)
+            const order = pois.length > 0 ? Math.max(...pois.map(p => p.order)) + 1 : 0;
+            
+            pois.push({ id, name, lat, lng, order });
+            savePOIsToStorage();
+            loadPOIs();
+        };
+
+        // 移除點位
+        window.removePOI = function(id) {
+            pois = pois.filter(p => p.id !== id);
+            savePOIsToStorage();
+            loadPOIs();
+        };
+
+        // 調整順序: 往上移
+        window.movePOIUp = function(index) {
+            if (index <= 0) return;
+            swapOrder(index, index - 1);
+        };
+
+        // 調整順序: 往下移
+        window.movePOIDown = function(index) {
+            if (index >= pois.length - 1) return;
+            swapOrder(index, index + 1);
+        };
+
+        // 交換兩個點的順序並更新
+        function swapOrder(indexA, indexB) {
+            const poiA = pois[indexA];
+            const poiB = pois[indexB];
+
+            // 本地交換順序
+            const tempOrder = poiA.order;
+            poiA.order = poiB.order;
+            poiB.order = tempOrder;
+
+            savePOIsToStorage();
+            loadPOIs();
+        }
+
+        // 聚焦點位
+        window.focusPOI = function(id) {
+            const poi = pois.find(p => p.id === id);
+            if (poi) {
+                map.setView([poi.lat, poi.lng], 15);
+                poi.marker.openPopup();
+            }
+        };
+
+        // 地圖點擊事件
+        map.on('click', function(e) {
+            const lat = e.latlng.lat;
+            const lng = e.latlng.lng;
+            const poiName = `自訂點 (${lat.toFixed(3)}, ${lng.toFixed(3)})`;
+            window.addPOI(poiName, lat, lng);
+        });
+
+        // 渲染左側清單 UI
+        function renderPOIList() {
+            const listEl = document.getElementById('poiList');
+            const emptyState = document.getElementById('emptyState');
+            document.getElementById('poiCount').textContent = pois.length;
+
+            if (pois.length === 0) {
+                listEl.innerHTML = '';
+                emptyState.textContent = "尚未新增任何興趣點";
+                listEl.appendChild(emptyState);
+                emptyState.style.display = 'block';
+                return;
+            }
+
+            listEl.innerHTML = '';
+            pois.forEach((poi, index) => {
+                const li = document.createElement('li');
+                li.className = "bg-white border border-gray-100 rounded-lg p-3 shadow-sm hover:shadow-md transition-shadow group flex flex-col gap-2";
+                
+                // 產生清單項目 HTML (包含上下移箭頭)
+                li.innerHTML = `
+                    <div class="flex justify-between items-start cursor-pointer" onclick="focusPOI('${poi.id}')">
+                        <div class="flex items-center gap-3">
+                            <!-- 排序控制器 -->
+                            <div class="flex flex-col gap-1 items-center bg-gray-50 p-1 rounded border border-gray-100" onclick="event.stopPropagation()">
+                                <button onclick="movePOIUp(${index})" class="text-gray-400 hover:text-blue-600 transition-colors disabled:opacity-20 disabled:cursor-not-allowed" ${index === 0 ? 'disabled' : ''}>
+                                    <i class="ph-fill ph-caret-up text-sm"></i>
+                                </button>
+                                <span class="text-[11px] font-bold text-gray-500 leading-none">${index + 1}</span>
+                                <button onclick="movePOIDown(${index})" class="text-gray-400 hover:text-blue-600 transition-colors disabled:opacity-20 disabled:cursor-not-allowed" ${index === pois.length - 1 ? 'disabled' : ''}>
+                                    <i class="ph-fill ph-caret-down text-sm"></i>
+                                </button>
+                            </div>
+                            <!-- 內容資訊 -->
+                            <div>
+                                <div class="font-medium text-gray-800 text-sm group-hover:text-blue-600 transition-colors">${poi.name}</div>
+                                <div class="text-[10px] text-gray-400 mt-0.5">${poi.lat.toFixed(4)}, ${poi.lng.toFixed(4)}</div>
+                            </div>
+                        </div>
+                        <button onclick="event.stopPropagation(); removePOI('${poi.id}')" class="text-gray-300 hover:text-red-500 p-1 rounded transition-colors" title="刪除">
+                            <i class="ph ph-trash text-lg"></i>
+                        </button>
+                    </div>
+                `;
+                listEl.appendChild(li);
+            });
+        }
+
+        // ==========================================
+        // 5. 搜尋功能 (使用 Photon API)
+        // ==========================================
+        document.getElementById('searchForm').addEventListener('submit', function(e) {
+            e.preventDefault();
+            const query = document.getElementById('searchInput').value.trim();
+            if (!query) return;
+
+            const statusEl = document.getElementById('searchStatus');
+            statusEl.classList.remove('hidden');
+            statusEl.textContent = '搜尋中...';
+            statusEl.className = 'text-xs text-blue-500 mt-2';
+
+            const searchUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=5`;
+
+            fetch(searchUrl)
+                .then(response => {
+                    if (!response.ok) throw new Error('Network response was not ok');
+                    return response.json();
+                })
+                .then(data => {
+                    const twResults = data.features ? data.features.filter(f => 
+                        f.properties.countrycode === 'TW' || 
+                        f.properties.country === '臺灣' || 
+                        f.properties.country === 'Taiwan'
+                    ) : [];
+                    
+                    const result = twResults.length > 0 ? twResults[0] : (data.features && data.features.length > 0 ? data.features[0] : null);
+
+                    if (result) {
+                        const lat = parseFloat(result.geometry.coordinates[1]);
+                        const lon = parseFloat(result.geometry.coordinates[0]);
+                        const p = result.properties;
+                        
+                        const addressParts = [p.name, p.street, p.housenumber, p.district, p.city, p.state].filter(Boolean);
+                        const displayName = [...new Set(addressParts)].join(', ');
+                        
+                        if (searchMarker) map.removeLayer(searchMarker);
+                        
+                        searchMarker = L.marker([lat, lon], { icon: searchIcon }).addTo(map);
+                        const safeName = (p.name || query).replace(/'/g, "\\'");
+                        
+                        searchMarker.bindPopup(`
+                            <div class="max-w-[200px]">
+                                <b class="text-blue-700 text-sm">搜尋結果</b><br>
+                                <span class="text-xs text-gray-600">${displayName}</span>
+                                <div class="mt-2 text-center">
+                                    <button onclick="addSearchToPOI('${safeName}', ${lat}, ${lon})" class="bg-blue-50 text-blue-600 border border-blue-200 px-2 py-1 rounded text-xs hover:bg-blue-100 w-full transition-colors">
+                                        加入我的興趣點
+                                    </button>
+                                </div>
+                            </div>
+                        `).openPopup();
+                        
+                        map.setView([lat, lon], 15);
+                        statusEl.textContent = '搜尋成功。';
+                        statusEl.className = 'text-xs text-green-500 mt-2';
+                        setTimeout(() => statusEl.classList.add('hidden'), 3000);
+                    } else {
+                        statusEl.textContent = '找不到相關地點，請嘗試其他關鍵字。';
+                        statusEl.className = 'text-xs text-red-500 mt-2';
+                    }
+                })
+                .catch(err => {
+                    console.error("Search error:", err);
+                    statusEl.textContent = '搜尋服務發生錯誤，請稍後再試。';
+                    statusEl.className = 'text-xs text-red-500 mt-2';
+                });
+        });
+
+        // 供彈出視窗內的按鈕呼叫：將搜尋結果寫入 LocalStorage
+        window.addSearchToPOI = function(name, lat, lng) {
+            window.addPOI(name, lat, lng);
+            if (searchMarker) {
+                map.removeLayer(searchMarker);
+                searchMarker = null;
+            }
+        };
+
+        // 初始化時載入 LocalStorage 的興趣點資料
+        loadPOIs();
+
+    </script>
+</body>
+</html>
